@@ -73,6 +73,7 @@ WITH latest_course_runs AS (
              ELSE h.assignment_id IS NULL
            END)
       AND (:include_zero_points = 1 OR COALESCE(a.points_possible, 1) <> 0)
+      AND (:include_ungraded = 1 OR COALESCE(json_extract(a.raw_json, '$.grading_type'), '') <> 'not_graded')
       AND (:student IS NULL OR lower(s.name) LIKE '%' || lower(:student) || '%')
       AND (
           :all_periods = 1

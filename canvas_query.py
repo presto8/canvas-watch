@@ -53,6 +53,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--show-hidden", action="store_true", help="Show only alerts that are hidden")
     parser.add_argument("--include-zero-points", action="store_true",
                         help="Include assignments worth 0 points in the alerts report")
+    parser.add_argument("--include-ungraded", action="store_true",
+                        help="Include assignments Canvas marks as not graded")
     parser.add_argument("tags", nargs="*", help="Alert tags for hide/unhide, e.g. AA or AA-AC")
     parser.add_argument("--yes", action="store_true", help="Hide without asking for confirmation")
     return parser.parse_args()
@@ -173,6 +175,7 @@ def alert_rows(
     period_selector: dict | None = None,
     hidden_filter: str = "visible",
     include_zero_points: bool = False,
+    include_ungraded: bool = False,
 ) -> list[sqlite3.Row]:
     """Run the alerts query and return its rows."""
     sql = (Path(__file__).parent / "queries" / "below_threshold_or_missing.sql").read_text(encoding="utf-8")
@@ -186,6 +189,7 @@ def alert_rows(
             "all_periods": int(all_periods),
             "hidden_filter": hidden_filter,
             "include_zero_points": int(include_zero_points),
+            "include_ungraded": int(include_ungraded),
             **selector,
         }).fetchall()
     finally:
@@ -222,7 +226,7 @@ def mint_tags(db_path: Path) -> dict[str, sqlite3.Row]:
     ensure_annotation_tables(db_path)
     run_id = latest_run_id(db_path)
     rows = alert_rows(db_path, None, 90.0, False, parse_period_selector(None, None),
-                      hidden_filter="all", include_zero_points=True)
+                      hidden_filter="all", include_zero_points=True, include_ungraded=True)
     tags = {alert_tag(index): dict(row, scrape_run_id=run_id)
             for index, row in enumerate(rows)}
     connection = sqlite3.connect(db_path)
@@ -817,9 +821,28 @@ def safe_https_url(value: str | None) -> str | None:
     return value
 
 
+def exclusion_notes(excluded_zero_points: int, excluded_ungraded: int) -> list[str]:
+    """Human-readable lines explaining rows the alerts filters left out."""
+    notes = []
+    if excluded_zero_points:
+        label = "assignment" if excluded_zero_points == 1 else "assignments"
+        notes.append(f"Excluded {excluded_zero_points} {label} worth 0 points; "
+                     "use --include-zero-points to see them.")
+    if excluded_ungraded:
+        label = "assignment" if excluded_ungraded == 1 else "assignments"
+        notes.append(f"Excluded {excluded_ungraded} ungraded {label}; "
+                     "use --include-ungraded to see them.")
+    return notes
+
+
+def print_exclusion_notes(excluded_zero_points: int, excluded_ungraded: int) -> None:
+    for note in exclusion_notes(excluded_zero_points, excluded_ungraded):
+        print(note)
+
+
 def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
                threshold: float = 90.0, scope: str = "current quarter",
-               excluded_zero_points: int = 0) -> str:
+               excluded_zero_points: int = 0, excluded_ungraded: int = 0) -> str:
     """Render alert rows as a complete HTML document with assignment links."""
     tag_of = {(item["student_id"], item["course_id"], item["assignment_id"]): tag
               for tag, item in tags.items()}
@@ -841,10 +864,8 @@ def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
         "<body>",
         "<h1>Canvas alerts</h1>",
     ]
-    if excluded_zero_points:
-        label = "assignment" if excluded_zero_points == 1 else "assignments"
-        parts.append(f"<p>Excluded {excluded_zero_points} {label} worth 0 points; "
-                     "run `canvas alerts --include-zero-points` to see them.</p>")
+    for note in exclusion_notes(excluded_zero_points, excluded_ungraded):
+        parts.append(f"<p>{html.escape(note, quote=True)}</p>")
     if not rows:
         parts.append(f"<p>No assignments below {threshold:g}% or missing in the {text(scope)}.</p>")
     else:
@@ -1074,6 +1095,7 @@ def show_alerts(
     output_format: str = "text",
     hidden_filter: str = "visible",
     include_zero_points: bool = False,
+    include_ungraded: bool = False,
 ) -> int:
     if not 0 <= threshold <= 100:
         print("--threshold must be between 0 and 100.", file=sys.stderr)
@@ -1091,12 +1113,20 @@ def show_alerts(
     try:
         selector = period_selector or parse_period_selector(None, None)
         rows = alert_rows(db_path, student_filter, threshold, all_periods, selector,
-                          hidden_filter=hidden_filter, include_zero_points=include_zero_points)
+                          hidden_filter=hidden_filter, include_zero_points=include_zero_points,
+                          include_ungraded=include_ungraded)
         excluded_zero_points = 0
+        excluded_ungraded = 0
         if not include_zero_points:
             excluded_zero_points = len(alert_rows(
                 db_path, student_filter, threshold, all_periods, selector,
-                hidden_filter=hidden_filter, include_zero_points=True)) - len(rows)
+                hidden_filter=hidden_filter, include_zero_points=True,
+                include_ungraded=include_ungraded)) - len(rows)
+        if not include_ungraded:
+            excluded_ungraded = len(alert_rows(
+                db_path, student_filter, threshold, all_periods, selector,
+                hidden_filter=hidden_filter, include_zero_points=include_zero_points,
+                include_ungraded=True)) - len(rows)
     except sqlite3.Error as exc:
         print(f"Could not query low-grade/missing assignments: {exc}", file=sys.stderr)
         return 1
@@ -1108,15 +1138,13 @@ def show_alerts(
         print(f"Could not tag alerts: {exc}", file=sys.stderr)
         return 1
     if output_format == "html":
-        print(alert_html(rows, tags, threshold, scope, excluded_zero_points), end="")
+        print(alert_html(rows, tags, threshold, scope, excluded_zero_points, excluded_ungraded), end="")
         if selector.get("grade_level") is not None:
             warn_unconfigured_students(students_without_graduation_year(db_path, student_filter))
         return 0
 
     if not rows:
-        if excluded_zero_points:
-            print(f"Excluded {excluded_zero_points} assignment(s) worth 0 points; "
-                  "use --include-zero-points to see them.")
+        print_exclusion_notes(excluded_zero_points, excluded_ungraded)
         print(f"No assignments below {threshold:g}% or missing in the {scope}.")
         return 0
 
@@ -1124,10 +1152,7 @@ def show_alerts(
               for tag, item in tags.items()}
 
     print(f"Assignments below {threshold:g}% or missing in the {scope}: {len(rows)}")
-    if excluded_zero_points:
-        label = "assignment" if excluded_zero_points == 1 else "assignments"
-        print(f"Excluded {excluded_zero_points} {label} worth 0 points; "
-              "use --include-zero-points to see them.")
+    print_exclusion_notes(excluded_zero_points, excluded_ungraded)
     print(f"{'TAG':5} {'STUDENT':24} {'COURSE':36} {'ASSIGNMENT':42} {'SCORE':14} {'PERCENT':10} {'DUE':12} FLAG")
     print(f"{'-' * 5} {'-' * 24} {'-' * 36} {'-' * 42} {'-' * 14} {'-' * 10} {'-' * 12} {'-' * 18}")
     for row in rows:
@@ -1456,7 +1481,8 @@ def main() -> int:
     if args.view == "alerts":
         hidden_filter = "hidden" if args.show_hidden else "visible"
         return show_alerts(args.db, args.student, args.threshold, args.all_periods, selector,
-                            args.format, hidden_filter, args.include_zero_points)
+                            args.format, hidden_filter, args.include_zero_points,
+                            args.include_ungraded)
     if args.view == "upcoming":
         return show_upcoming(args.db, args.student, args.days, args.all_periods,
                              args.include_submitted, selector)

@@ -826,5 +826,51 @@ class TaggedAssignmentTests(unittest.TestCase):
             self.assertEqual(parse_args().tag, "be")
 
 
+class UngradedAlertTests(unittest.TestCase):
+    ASSIGNMENTS = [
+        {"id": 101, "name": "Reading Only", "points_possible": None,
+         "due_at": "2026-10-09T00:00:00Z", "grading_type": "not_graded"},
+        {"id": 102, "name": "Real Work", "points_possible": 20, "due_at": "2026-10-10T00:00:00Z"},
+    ]
+
+    def test_ungraded_assignments_are_excluded_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Real Work", output.getvalue())
+            self.assertNotIn("Reading Only", output.getvalue())
+            self.assertIn("Excluded 1 ungraded assignment", output.getvalue())
+            self.assertIn("[AB]", output.getvalue())
+
+    def test_include_ungraded_restores_them(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database, include_ungraded=True)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Reading Only", output.getvalue())
+            self.assertNotIn("Excluded 1 ungraded", output.getvalue())
+
+    def test_html_mentions_excluded_ungraded_assignments(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, output_format="html"), 0)
+            self.assertIn("Excluded 1 ungraded assignment", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

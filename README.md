@@ -159,8 +159,9 @@ canvas show BE
 canvas show --tag BE --with-comments
 ```
 
-Assignments worth 0 points are left out of the alerts report (they cannot be
-graded below threshold). Add `--include-zero-points` to see them anyway.
+Assignments worth 0 points, and assignments Canvas marks as not graded, are left
+out of the alerts report — neither can be graded below threshold. Add
+`--include-zero-points` or `--include-ungraded` to see them anyway.
 
 The SQL is in `queries/below_threshold_or_missing.sql`. Percentages use Canvas
 score divided by points possible; letter-only grades without a numeric score
