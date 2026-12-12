@@ -72,6 +72,7 @@ WITH latest_course_runs AS (
              WHEN 'all' THEN 1
              ELSE h.assignment_id IS NULL
            END)
+      AND (:include_zero_points = 1 OR COALESCE(a.points_possible, 1) <> 0)
       AND (:student IS NULL OR lower(s.name) LIKE '%' || lower(:student) || '%')
       AND (
           :all_periods = 1

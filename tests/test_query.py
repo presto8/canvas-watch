@@ -585,5 +585,57 @@ class AlertHideTests(unittest.TestCase):
             self.assertNotIn("Missing Work", output.getvalue())
 
 
+class AlertZeroPointTests(unittest.TestCase):
+    ASSIGNMENTS = [
+        {"id": 101, "name": "Zero Points", "points_possible": 0, "due_at": "2026-10-09T00:00:00Z"},
+        {"id": 102, "name": "Real Work", "points_possible": 20, "due_at": "2026-10-10T00:00:00Z"},
+    ]
+
+    def test_zero_point_assignments_are_excluded_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Real Work", output.getvalue())
+            self.assertNotIn("Zero Points", output.getvalue())
+            self.assertIn("Excluded 1 assignment worth 0 points", output.getvalue())
+            self.assertIn("[AB]", output.getvalue())
+
+    def test_include_zero_points_restores_them(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database, include_zero_points=True)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Zero Points", output.getvalue())
+            self.assertIn("[AA]", output.getvalue())
+            self.assertNotIn("Excluded", output.getvalue())
+
+    def test_null_point_assignments_are_still_reported(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 103, "name": "Reading Assignment", "points_possible": None,
+                 "due_at": "2026-10-11T00:00:00Z"},
+            ]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Reading Assignment", output.getvalue())
+            self.assertNotIn("Excluded", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

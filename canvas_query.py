@@ -50,6 +50,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--as-of", type=date.fromisoformat, default=date.today(), metavar="YYYY-MM-DD",
                         help="Date used to determine current terms (default: today)")
     parser.add_argument("--show-hidden", action="store_true", help="Show only alerts that are hidden")
+    parser.add_argument("--include-zero-points", action="store_true",
+                        help="Include assignments worth 0 points in the alerts report")
     parser.add_argument("tags", nargs="*", help="Alert tags for hide/unhide, e.g. AA or AA-AC")
     parser.add_argument("--yes", action="store_true", help="Hide without asking for confirmation")
     return parser.parse_args()
@@ -856,6 +858,7 @@ def show_alerts(
     period_selector: dict | None = None,
     output_format: str = "text",
     hidden_filter: str = "visible",
+    include_zero_points: bool = False,
 ) -> int:
     if not 0 <= threshold <= 100:
         print("--threshold must be between 0 and 100.", file=sys.stderr)
@@ -871,7 +874,12 @@ def show_alerts(
     try:
         selector = period_selector or parse_period_selector(None, None)
         rows = alert_rows(db_path, student_filter, threshold, all_periods, selector,
-                          hidden_filter=hidden_filter)
+                          hidden_filter=hidden_filter, include_zero_points=include_zero_points)
+        excluded_zero_points = 0
+        if not include_zero_points:
+            excluded_zero_points = len(alert_rows(
+                db_path, student_filter, threshold, all_periods, selector,
+                hidden_filter=hidden_filter, include_zero_points=True)) - len(rows)
     except sqlite3.Error as exc:
         print(f"Could not query low-grade/missing assignments: {exc}", file=sys.stderr)
         return 1
@@ -885,6 +893,9 @@ def show_alerts(
         return 0
 
     if not rows:
+        if excluded_zero_points:
+            print(f"Excluded {excluded_zero_points} assignment(s) worth 0 points; "
+                  "use --include-zero-points to see them.")
         print(f"No assignments below {threshold:g}% or missing in the {scope}.")
         return 0
 
@@ -892,6 +903,10 @@ def show_alerts(
               for tag, item in tags.items()}
 
     print(f"Assignments below {threshold:g}% or missing in the {scope}: {len(rows)}")
+    if excluded_zero_points:
+        label = "assignment" if excluded_zero_points == 1 else "assignments"
+        print(f"Excluded {excluded_zero_points} {label} worth 0 points; "
+              "use --include-zero-points to see them.")
     print(f"{'TAG':5} {'STUDENT':24} {'COURSE':36} {'ASSIGNMENT':42} {'SCORE':14} {'PERCENT':10} {'DUE':12} FLAG")
     print(f"{'-' * 5} {'-' * 24} {'-' * 36} {'-' * 42} {'-' * 14} {'-' * 10} {'-' * 12} {'-' * 18}")
     for row in rows:
@@ -1214,7 +1229,7 @@ def main() -> int:
     if args.view == "alerts":
         hidden_filter = "hidden" if args.show_hidden else "visible"
         return show_alerts(args.db, args.student, args.threshold, args.all_periods, selector,
-                            args.format, hidden_filter)
+                            args.format, hidden_filter, args.include_zero_points)
     if args.view == "upcoming":
         return show_upcoming(args.db, args.student, args.days, args.all_periods,
                              args.include_submitted, selector)

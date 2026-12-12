@@ -151,6 +151,9 @@ canvas alerts --show-hidden   # review what is hidden
 canvas unhide AA              # bring it back
 ```
 
+Assignments worth 0 points are left out of the alerts report (they cannot be
+graded below threshold). Add `--include-zero-points` to see them anyway.
+
 The SQL is in `queries/below_threshold_or_missing.sql`. Percentages use Canvas
 score divided by points possible; letter-only grades without a numeric score
 are not comparable to a percentage threshold.
