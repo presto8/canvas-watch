@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 import textwrap
 from urllib.parse import urlparse
@@ -27,8 +27,8 @@ from canvas_periods import (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("view", nargs="?", choices=("all", "students", "classes", "assignments", "comments", "not-submitted", "alerts", "upcoming", "history", "student-set"), default="all",
-                        help="Show students, classes, grades, comments, alerts, deadlines, or recent history")
+    parser.add_argument("view", nargs="?", choices=("all", "students", "classes", "assignments", "comments", "not-submitted", "alerts", "upcoming", "history", "student-set", "hide", "unhide"), default="all",
+                        help="Show students, classes, grades, comments, alerts, deadlines, recent history, or hide alerts")
     parser.add_argument("--db", type=Path, default=Path("data/canvas.sqlite3"), help="SQLite database path")
     parser.add_argument("--student", help="Show only a student whose name contains this text")
     parser.add_argument("--graduation-year", type=int, help="Graduation year to save for a student")
@@ -49,6 +49,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--with-comments", action="store_true", help="Include non-student comments in an assignment view")
     parser.add_argument("--as-of", type=date.fromisoformat, default=date.today(), metavar="YYYY-MM-DD",
                         help="Date used to determine current terms (default: today)")
+    parser.add_argument("--show-hidden", action="store_true", help="Show only alerts that are hidden")
+    parser.add_argument("tags", nargs="*", help="Alert tags for hide/unhide, e.g. AA or AA-AC")
+    parser.add_argument("--yes", action="store_true", help="Hide without asking for confirmation")
     return parser.parse_args()
 
 
@@ -719,6 +722,132 @@ def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
     return "\n".join(parts) + "\n"
 
 
+def expand_tag_specs(specs: list[str]) -> list[str]:
+    """Expand tag specs such as ``AA-AC`` into individual tags."""
+    expanded: list[str] = []
+    for spec in specs:
+        text = spec.strip().upper()
+        if not text:
+            continue
+        if "-" in text:
+            start, _, end = text.partition("-")
+            if len(start) != len(end) or not start.isalpha() or not end.isalpha():
+                raise ValueError(f"Invalid tag range: {spec!r}")
+            first = tag_index(start)
+            last = tag_index(end)
+            if last < first:
+                raise ValueError(f"Tag range runs backwards: {spec!r}")
+            expanded.extend(alert_tag(index) for index in range(first, last + 1))
+        else:
+            expanded.append(text)
+    return expanded
+
+
+def tag_index(tag: str) -> int:
+    """Inverse of ``alert_tag`` for tags of one length."""
+    if not tag.isalpha():
+        raise ValueError(f"Invalid alert tag: {tag!r}")
+    length = len(tag)
+    index = sum(26 ** size for size in range(2, length))
+    value = 0
+    for position, letter in enumerate(tag):
+        value += (ord(letter) - ord("A")) * 26 ** (length - 1 - position)
+    return index + value
+
+
+def hide_assignments(db_path: Path, specs: list[str], assume_yes: bool = False) -> int:
+    """Hide alerts named by tag, after showing exactly what will be hidden."""
+    try:
+        ensure_annotation_tables(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Could not prepare alert annotations: {exc}", file=sys.stderr)
+        return 1
+    tags = stored_tag_map(db_path)
+    if not tags:
+        print("Tags refresh with each sync and the latest sync has no tagged alert report yet. "
+              "Run `canvas alerts` and hide by the tags it shows.", file=sys.stderr)
+        return 2
+    try:
+        wanted = expand_tag_specs(specs)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    unknown = [tag for tag in wanted if tag not in tags]
+    if unknown:
+        print(f"No alert has tag: {', '.join(unknown)}", file=sys.stderr)
+        return 2
+
+    targets = [tags[tag] for tag in wanted]
+    for tag, item in zip(wanted, targets):
+        print(f"[{tag}] {item['student']}  {item['course']}  {item['assignment']}")
+    if not assume_yes:
+        answer = input(f"Hide these {len(targets)} assignment(s)? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            print("Nothing hidden.")
+            return 0
+
+    connection = sqlite3.connect(db_path)
+    try:
+        with connection:
+            connection.executemany("""
+                INSERT OR REPLACE INTO hidden_assignments (
+                    student_id, course_id, assignment_id,
+                    student_name, course_name, assignment_name, hidden_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, [
+                (item["student_id"], item["course_id"], item["assignment_id"],
+                 item["student"], item["course"], item["assignment"],
+                 datetime.now(timezone.utc).isoformat())
+                for item in targets
+            ])
+    except sqlite3.Error as exc:
+        print(f"Could not hide alerts: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+    os.chmod(db_path, 0o600)
+    print(f"Hid {len(targets)} assignment(s). Use `canvas alerts --show-hidden` to review them.")
+    return 0
+
+
+def unhide_assignments(db_path: Path, specs: list[str]) -> int:
+    """Unhide alerts previously hidden by tag."""
+    try:
+        ensure_annotation_tables(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Could not prepare alert annotations: {exc}", file=sys.stderr)
+        return 1
+    try:
+        wanted = expand_tag_specs(specs)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    tags = stored_tag_map(db_path)
+    if not tags:
+        tags = mint_tags(db_path)
+    targets = [tags[tag] for tag in wanted if tag in tags]
+    if not targets:
+        print("No hidden alert matches those tags.", file=sys.stderr)
+        return 2
+
+    connection = sqlite3.connect(db_path)
+    try:
+        with connection:
+            cursor = connection.executemany("""
+                DELETE FROM hidden_assignments
+                WHERE student_id = ? AND course_id = ? AND assignment_id = ?
+            """, [(item["student_id"], item["course_id"], item["assignment_id"])
+                  for item in targets])
+    except sqlite3.Error as exc:
+        print(f"Could not unhide alerts: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+    os.chmod(db_path, 0o600)
+    print(f"Unhid {len(targets)} assignment(s).")
+    return 0
+
+
 def show_alerts(
     db_path: Path,
     student_filter: str | None = None,
@@ -726,6 +855,7 @@ def show_alerts(
     all_periods: bool = False,
     period_selector: dict | None = None,
     output_format: str = "text",
+    hidden_filter: str = "visible",
 ) -> int:
     if not 0 <= threshold <= 100:
         print("--threshold must be between 0 and 100.", file=sys.stderr)
@@ -740,7 +870,8 @@ def show_alerts(
         return 1
     try:
         selector = period_selector or parse_period_selector(None, None)
-        rows = alert_rows(db_path, student_filter, threshold, all_periods, selector)
+        rows = alert_rows(db_path, student_filter, threshold, all_periods, selector,
+                          hidden_filter=hidden_filter)
     except sqlite3.Error as exc:
         print(f"Could not query low-grade/missing assignments: {exc}", file=sys.stderr)
         return 1
@@ -1040,6 +1171,16 @@ def main() -> int:
             print(f"Database not found: {args.db}. Run `canvas sync` first.", file=sys.stderr)
             return 2
         return set_student_graduation_year(args.db, args.student, args.graduation_year)
+    if args.view in ("hide", "unhide"):
+        if not args.tags:
+            print(f"Name the alerts to {args.view} by tag, e.g. canvas {args.view} AA AB.", file=sys.stderr)
+            return 2
+        if not args.db.is_file():
+            print(f"Database not found: {args.db}. Run `canvas sync` first.", file=sys.stderr)
+            return 2
+        if args.view == "hide":
+            return hide_assignments(args.db, args.tags, args.yes)
+        return unhide_assignments(args.db, args.tags)
     period_views = {"assignments", "comments", "not-submitted", "alerts", "upcoming"}
     if args.format != "text" and args.view != "alerts":
         print("--format applies only to the alerts view.", file=sys.stderr)
@@ -1071,8 +1212,9 @@ def main() -> int:
     if args.view == "comments":
         return show_comments(args.db, args.student, args.course, args.all_periods, selector)
     if args.view == "alerts":
+        hidden_filter = "hidden" if args.show_hidden else "visible"
         return show_alerts(args.db, args.student, args.threshold, args.all_periods, selector,
-                            args.format)
+                            args.format, hidden_filter)
     if args.view == "upcoming":
         return show_upcoming(args.db, args.student, args.days, args.all_periods,
                              args.include_submitted, selector)

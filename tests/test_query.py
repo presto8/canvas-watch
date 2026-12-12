@@ -2,13 +2,15 @@ import io
 import tempfile
 import sqlite3
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from canvas_query import (
     alert_tag,
     estimate_grade_level,
+    expand_tag_specs,
+    hide_assignments,
     latest_run_id,
     mint_tags,
     set_student_graduation_year,
@@ -20,6 +22,7 @@ from canvas_query import (
     stored_tag_map,
     student_label,
     teacher_comments,
+    unhide_assignments,
 )
 
 
@@ -510,6 +513,76 @@ class AlertHtmlReportTests(unittest.TestCase):
             self.assertTrue(html.startswith("<!DOCTYPE html>"), html[:40])
             self.assertIn("No assignments below 90%", html)
             self.assertIn("</html>", html)
+
+
+class AlertHideTests(unittest.TestCase):
+    def test_expand_tag_specs_supports_ranges_and_rejects_reversed_ones(self):
+        self.assertEqual(expand_tag_specs(["AA-AC", "AZ"]), ["AA", "AB", "AC", "AZ"])
+        with self.assertRaises(ValueError):
+            expand_tag_specs(["AC-AA"])
+
+    def test_hide_by_tag_removes_rows_and_unhide_restores_them(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+                self.assertEqual(hide_assignments(database, ["AA"], assume_yes=True), 0)
+            self.assertIn("Hid 1 assignment", output.getvalue())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertNotIn("Low Score", output.getvalue())
+            self.assertIn("Missing Work", output.getvalue())
+
+            data = alert_sync_data(ALERT_ASSIGNMENTS)
+            data["scraped_at"] = "2026-01-02T00:00:00+00:00"
+            store_observed_data(data, database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertNotIn("Low Score", output.getvalue())
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(unhide_assignments(database, ["AA"]), 0)
+                self.assertEqual(show_alerts(database), 0)
+                output = io.StringIO()
+
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertIn("Low Score", output.getvalue())
+
+    def test_hide_refuses_when_latest_sync_has_no_tag_map(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = hide_assignments(database, ["AA"], assume_yes=True)
+
+            self.assertEqual(result, 2)
+            self.assertIn("Run `canvas alerts`", output.getvalue())
+
+    def test_show_hidden_lists_hidden_rows_with_tags(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            with redirect_stdout(io.StringIO()):
+                show_alerts(database)
+                hide_assignments(database, ["AA"], assume_yes=True)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, hidden_filter="hidden"), 0)
+            self.assertIn("[AA]", output.getvalue())
+            self.assertIn("Low Score", output.getvalue())
+            self.assertNotIn("Missing Work", output.getvalue())
 
 
 if __name__ == "__main__":
