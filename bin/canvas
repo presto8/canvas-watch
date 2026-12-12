@@ -24,6 +24,8 @@ Commands:
   student set --student NAME --graduation-year YYYY
                        Save a student's expected graduation year locally
   show --student NAME --course NAME [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
+  show TAG [--with-comments]
+                       Show one alert's details, e.g. 'canvas show BE'
                        Show assignments and grades for a selected school period
   comments [--student NAME] [--course NAME] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Show non-student comments on assignments

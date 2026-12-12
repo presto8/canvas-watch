@@ -3,6 +3,7 @@ import tempfile
 import sqlite3
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,7 +18,9 @@ from canvas_query import (
     show_alerts,
     show_assignments,
     show_history,
+    parse_args,
     show_not_submitted,
+    show_tagged_assignment,
     show_upcoming,
     stored_tag_map,
     student_label,
@@ -744,6 +747,83 @@ class ReviewFixTests(unittest.TestCase):
     def test_tag_ranges_reject_single_letter_endpoints(self):
         with self.assertRaises(ValueError):
             expand_tag_specs(["A-C"])
+
+
+class TaggedAssignmentTests(unittest.TestCase):
+    ASSIGNMENT = {
+        "id": 101,
+        "name": 'Read "Black-Eyed Women"',
+        "points_possible": None,
+        "due_at": "2026-10-20T16:00:00Z",
+        "html_url": "https://example.instructure.com/courses/11/assignments/101",
+        "description": "<p>Read <b>pages</b> 3&ndash;5 &amp; take notes</p>",
+    }
+    SUBMISSION = {
+        "id": 201,
+        "assignment_id": 101,
+        "submission_comments": [{
+            "author_id": 9,
+            "author_name": "Teacher",
+            "comment": "<p>Nice work</p>",
+            "created_at": "2026-11-10T00:00:00Z",
+        }],
+    }
+
+    def seed(self, directory, with_map=True):
+        database = Path(directory) / "canvas.sqlite3"
+        store_observed_data(alert_sync_data([self.ASSIGNMENT], submissions=[self.SUBMISSION]), database)
+        if with_map:
+            mint_tags(database)
+        return database
+
+    def test_show_tag_prints_details_and_links(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = self.seed(temporary_directory)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_tagged_assignment(database, "AA")
+            text = output.getvalue()
+            self.assertEqual(result, 0)
+            self.assertIn('Read "Black-Eyed Women"', text)
+            self.assertIn("https://example.instructure.com/courses/11/assignments/101", text)
+            self.assertIn("Description:", text)
+            self.assertIn("Read pages 3–5 & take notes", text)
+            self.assertNotIn("<p>", text)
+            self.assertNotIn("Nice work", text)
+
+    def test_show_tag_includes_comments_when_asked(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = self.seed(temporary_directory)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_tagged_assignment(database, "aa", include_comments=True)
+            self.assertEqual(result, 0)
+            self.assertIn("Teacher", output.getvalue())
+            self.assertIn("Nice work", output.getvalue())
+
+    def test_show_tag_reports_unknown_tags(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = self.seed(temporary_directory)
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = show_tagged_assignment(database, "ZZ")
+            self.assertEqual(result, 2)
+            self.assertIn("No alert has tag", output.getvalue())
+
+    def test_show_tag_refuses_when_no_report_has_been_rendered(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = self.seed(temporary_directory, with_map=False)
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = show_tagged_assignment(database, "AA")
+            self.assertEqual(result, 2)
+            self.assertIn("Run `canvas alerts`", output.getvalue())
+
+    def test_show_accepts_a_bare_tag_or_tag_flag(self):
+        with mock.patch("sys.argv", ["canvas_query.py", "assignments", "BE"]):
+            self.assertEqual(parse_args().tags, ["BE"])
+        with mock.patch("sys.argv", ["canvas_query.py", "assignments", "--tag", "be"]):
+            self.assertEqual(parse_args().tag, "be")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--student", help="Show only a student whose name contains this text")
     parser.add_argument("--graduation-year", type=int, help="Graduation year to save for a student")
     parser.add_argument("--course", help="Course name or ID (required for assignments view)")
+    parser.add_argument("--tag", help="Alert tag to show in full, e.g. BE")
     parser.add_argument("--all-periods", "--all-classes", dest="all_periods", action="store_true",
                         help="Include assignments outside the current grading period in show/missing views")
     period_group = parser.add_mutually_exclusive_group()
@@ -331,6 +332,160 @@ def teacher_comments(submission: dict, student_id: int) -> list[dict]:
                 "attachments": comment.get("attachments") or [],
             })
     return result
+
+
+def show_tagged_assignment(db_path: Path, tag: str, include_comments: bool = False) -> int:
+    """Show the details of the alert with the given tag."""
+    wanted = (tag or "").strip().upper()
+    if not wanted:
+        print("Name an alert tag, e.g. canvas show BE.", file=sys.stderr)
+        return 2
+    try:
+        ensure_annotation_tables(db_path)
+        tags = stored_tag_map(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Could not read alert tags: {exc}", file=sys.stderr)
+        return 1
+    if not tags:
+        print("Tags refresh with each sync and the latest sync has no tagged alert report yet. "
+              "Run `canvas alerts` to see the current tags.", file=sys.stderr)
+        return 2
+    item = tags.get(wanted)
+    if item is None:
+        print(f"No alert has tag {wanted}. Run `canvas alerts` to see the current tags.", file=sys.stderr)
+        return 2
+
+    connection = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        assignment = connection.execute("""
+            SELECT a.name, a.points_possible, a.due_at, a.raw_json
+            FROM assignments AS a
+            WHERE a.student_id = ? AND a.course_id = ? AND a.assignment_id = ?
+              AND a.scrape_run_id = (
+                SELECT MAX(latest.scrape_run_id) FROM course_scrapes AS latest
+                WHERE latest.student_id = a.student_id AND latest.course_id = a.course_id
+              )
+        """, (item["student_id"], item["course_id"], item["assignment_id"])).fetchone()
+        submission = connection.execute("""
+            SELECT score, grade, submitted_at, graded_at, workflow_state, raw_json
+            FROM submissions
+            WHERE student_id = ? AND course_id = ? AND assignment_id = ?
+              AND scrape_run_id = (
+                SELECT MAX(latest.scrape_run_id) FROM course_scrapes AS latest
+                WHERE latest.student_id = submissions.student_id
+                  AND latest.course_id = submissions.course_id
+              )
+            LIMIT 1
+        """, (item["student_id"], item["course_id"], item["assignment_id"])).fetchone()
+        period = connection.execute("""
+            SELECT gp.title
+            FROM grading_periods AS gp
+            JOIN enrollments AS e
+              ON e.scrape_run_id = gp.scrape_run_id AND e.student_id = gp.student_id
+             AND e.course_id = gp.course_id
+            WHERE gp.student_id = ? AND gp.course_id = ?
+              AND gp.scrape_run_id = (
+                SELECT MAX(latest.scrape_run_id) FROM course_scrapes AS latest
+                WHERE latest.student_id = gp.student_id AND latest.course_id = gp.course_id
+              )
+              AND gp.grading_period_id = CAST(json_extract(e.raw_json, '$.current_grading_period_id') AS INTEGER)
+            LIMIT 1
+        """, (item["student_id"], item["course_id"])).fetchone()
+    except sqlite3.Error as exc:
+        print(f"Could not read the assignment: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+
+    assignment_data = json.loads(assignment["raw_json"] or "{}") if assignment else {}
+    submission_data = json.loads(submission["raw_json"] or "{}") if submission else {}
+    name = assignment["name"] if assignment else item["assignment"]
+
+    print(f"[{wanted}] {name}")
+    print(f"  Student: {item['student']}")
+    print(f"  Course:  {item['course']}")
+    if period and period["title"]:
+        print(f"  Period:  {period['title']}")
+    print(f"  Due:     {format_due(assignment['due_at'] if assignment else None)}")
+    if assignment and assignment["points_possible"] is not None:
+        print(f"  Points:  {assignment['points_possible']:g}")
+    else:
+        print("  Points:  —")
+    print(f"  Score:   {describe_score(submission, assignment)}")
+    print(f"  Status:  {describe_status(submission, assignment)}")
+    url = safe_https_url(assignment_data.get("html_url"))
+    print(f"  Canvas:  {url or '—'}")
+
+    description = plain_text(assignment_data.get("description"))
+    if description:
+        print("\nDescription:")
+        for line in textwrap.wrap(description, width=88):
+            print(f"  {line}")
+
+    if include_comments:
+        comments = teacher_comments(submission_data, item["student_id"])
+        print("\nComments:")
+        if not comments:
+            print("  (none)")
+        for comment in comments:
+            created = (comment.get("created_at") or "")[:10] or "date unknown"
+            print(f"  {created} {comment['author']}: {comment['text']}")
+    return 0
+
+
+def plain_text(value) -> str:
+    """Convert a Canvas HTML fragment to readable plain text."""
+    if not value:
+        return ""
+    text = html.unescape(str(value))
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]*>", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def describe_score(submission, assignment) -> str:
+    if submission is None:
+        return "—"
+    score = submission["score"]
+    points = assignment["points_possible"] if assignment else None
+    if score is not None:
+        return f"{score:g}/{points:g}" if points is not None else f"{score:g}"
+    return submission["grade"] or "—"
+
+
+def describe_missing(submission, assignment) -> str:
+    if submission is not None and submission["submitted_at"]:
+        return "Submitted"
+    due = assignment["due_at"] if assignment else None
+    if due and due < datetime.now(timezone.utc).isoformat():
+        return "Missing"
+    return "Not submitted"
+
+
+def describe_status(submission, assignment) -> str:
+    state = (submission["workflow_state"] or "").lower() if submission else ""
+    labels = {
+        "graded": "Graded",
+        "submitted": "Submitted",
+        "pending_review": "Submitted, awaiting review",
+        "unsubmitted": "Not submitted",
+    }
+    return labels.get(state) or describe_missing(submission, assignment)
+
+
+def format_due(value: str | None) -> str:
+    """Show a Canvas due date in local time, e.g. 2026-10-20 09:00 PDT."""
+    if not value:
+        return "—"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    local = parsed.astimezone()
+    return local.strftime("%Y-%m-%d %H:%M %Z")
 
 
 def show_assignments(db_path: Path, student_query: str, course_query: str,
@@ -1279,8 +1434,14 @@ def main() -> int:
         return 1
 
     if args.view == "assignments":
+        tag = args.tag or (args.tags[0] if args.tags and not args.course else None)
+        if args.tags and len(args.tags) > 1:
+            print("Show one alert tag at a time, e.g. canvas show BE.", file=sys.stderr)
+            return 2
+        if tag:
+            return show_tagged_assignment(args.db, tag, args.with_comments)
         if not args.student or not args.course:
-            print("The assignments view requires both --student and --course.", file=sys.stderr)
+            print("The assignments view requires both --student and --course, or one alert tag.", file=sys.stderr)
             return 2
         try:
             return show_assignments(args.db, args.student, args.course, args.all_periods,

@@ -151,6 +151,14 @@ canvas alerts --show-hidden   # review what is hidden
 canvas unhide AA              # bring it back
 ```
 
+Open one alert in full — points, due date, score, status, description, and the
+Canvas link. Comments appear with `--with-comments`:
+
+```bash
+canvas show BE
+canvas show --tag BE --with-comments
+```
+
 Assignments worth 0 points are left out of the alerts report (they cannot be
 graded below threshold). Add `--include-zero-points` to see them anyway.
 
