@@ -13,6 +13,7 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 import textwrap
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from canvas_periods import (
@@ -40,6 +41,8 @@ def parse_args() -> argparse.Namespace:
     period_group.add_argument("--semester", metavar="YEAR/GRADE-SN",
                               help="Select two quarters, e.g. 2020-S1 or 10th-S1")
     parser.add_argument("--threshold", type=float, default=90.0, help="Low-grade percentage threshold (default: 90)")
+    parser.add_argument("--format", choices=("text", "html"), default="text",
+                        help="Alerts output format: text (default) or html")
     parser.add_argument("--days", type=int, default=7, help="Upcoming deadline window in days (default: 7)")
     parser.add_argument("--include-submitted", action="store_true", help="Include assignments already submitted or graded")
     parser.add_argument("--limit", type=int, default=10, help="Number of recent runs/changes to show (default: 10)")
@@ -637,15 +640,98 @@ def show_not_submitted(db_path: Path, student_filter: str | None = None, all_per
     return 0
 
 
+def safe_https_url(value: str | None) -> str | None:
+    """Return the URL only when it is an absolute HTTPS link."""
+    if not value:
+        return None
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.netloc:
+        return None
+    return value
+
+
+def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
+               threshold: float = 90.0, scope: str = "current quarter") -> str:
+    """Render alert rows as a complete HTML document with assignment links."""
+    tag_of = {(item["student_id"], item["course_id"], item["assignment_id"]): tag
+              for tag, item in tags.items()}
+
+    def text(value) -> str:
+        return html.escape("" if value is None else str(value), quote=True)
+
+    def assignment_cell(row: sqlite3.Row) -> str:
+        name = text(row["assignment"])
+        url = safe_https_url(row["html_url"])
+        if url is None:
+            return name
+        return f'<a href="{html.escape(str(url), quote=True)}">{name}</a>'
+
+    parts = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        '<head><meta charset="utf-8"><title>Canvas alerts</title></head>',
+        "<body>",
+        "<h1>Canvas alerts</h1>",
+    ]
+    if not rows:
+        parts.append(f"<p>No assignments below {threshold:g}% or missing in the {text(scope)}.</p>")
+    else:
+        parts.append(f"<p>Assignments below {threshold:g}% or missing in the {text(scope)}: {len(rows)}</p>")
+        parts.append("<table>")
+        parts.append("<thead><tr>" + "".join(
+            f"<th>{heading}</th>" for heading in
+            ("Tag", "Student", "Course", "Assignment", "Score", "Percent", "Due", "Flag")
+        ) + "</tr></thead>")
+        parts.append("<tbody>")
+        for row in rows:
+            key = (row["student_id"], row["course_id"], row["assignment_id"])
+            tag = f"[{tag_of[key]}]" if key in tag_of else "[--]"
+            score = "—"
+            if row["score"] is not None:
+                score = f"{row['score']:g}"
+                if row["points_possible"] is not None:
+                    score += f"/{row['points_possible']:g}"
+            elif row["grade"]:
+                score = str(row["grade"])
+            percentage = f"{row['percentage']:.1f}%" if row["percentage"] is not None else "—"
+            flag = row["reason"] + ("*" if row["data_status"] == "partial" else "")
+            cells = [
+                tag,
+                row["student"],
+                row["course"],
+                assignment_cell(row),
+                score,
+                percentage,
+                (row["due_at"] or "")[:10] or "—",
+                flag,
+            ]
+            parts.append("<tr>" + "".join(f"<td>{text(cell)}</td>" if index != 3 else f"<td>{cell}</td>"
+                                          for index, cell in enumerate(cells)) + "</tr>")
+        parts.append("</tbody>")
+        parts.append("</table>")
+    parts.append("<p>Percentages use Canvas score ÷ points possible. "
+                 "Letter-only grades without numeric scores may not be comparable.</p>")
+    parts.append("</body>")
+    parts.append("</html>")
+    return "\n".join(parts) + "\n"
+
+
 def show_alerts(
     db_path: Path,
     student_filter: str | None = None,
     threshold: float = 90.0,
     all_periods: bool = False,
     period_selector: dict | None = None,
+    output_format: str = "text",
 ) -> int:
     if not 0 <= threshold <= 100:
         print("--threshold must be between 0 and 100.", file=sys.stderr)
+        return 2
+    if output_format not in ("text", "html"):
+        print("--format must be text or html.", file=sys.stderr)
         return 2
     try:
         ensure_annotation_tables(db_path)
@@ -660,11 +746,17 @@ def show_alerts(
         return 1
 
     scope = period_scope(selector, all_periods)
+    tags = mint_tags(db_path, threshold, all_periods, selector)
+    if output_format == "html":
+        print(alert_html(rows, tags, threshold, scope), end="")
+        if selector.get("grade_level") is not None:
+            warn_unconfigured_students(students_without_graduation_year(db_path, student_filter))
+        return 0
+
     if not rows:
         print(f"No assignments below {threshold:g}% or missing in the {scope}.")
         return 0
 
-    tags = mint_tags(db_path, threshold, all_periods, selector)
     tag_of = {(item["student_id"], item["course_id"], item["assignment_id"]): tag
               for tag, item in tags.items()}
 
@@ -949,6 +1041,9 @@ def main() -> int:
             return 2
         return set_student_graduation_year(args.db, args.student, args.graduation_year)
     period_views = {"assignments", "comments", "not-submitted", "alerts", "upcoming"}
+    if args.format != "text" and args.view != "alerts":
+        print("--format applies only to the alerts view.", file=sys.stderr)
+        return 2
     if (args.all_periods or selector_requested(selector)) and args.view not in period_views:
         print("Period selectors apply to assignment, comment, alert, and deadline views.", file=sys.stderr)
         return 2
@@ -976,7 +1071,8 @@ def main() -> int:
     if args.view == "comments":
         return show_comments(args.db, args.student, args.course, args.all_periods, selector)
     if args.view == "alerts":
-        return show_alerts(args.db, args.student, args.threshold, args.all_periods, selector)
+        return show_alerts(args.db, args.student, args.threshold, args.all_periods, selector,
+                            args.format)
     if args.view == "upcoming":
         return show_upcoming(args.db, args.student, args.days, args.all_periods,
                              args.include_submitted, selector)

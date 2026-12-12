@@ -464,5 +464,53 @@ class AlertTextReportTests(unittest.TestCase):
             self.assertNotIn("Low Score", output.getvalue())
 
 
+class AlertHtmlReportTests(unittest.TestCase):
+    def render(self, database, **kwargs):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = show_alerts(database, output_format="html", **kwargs)
+        self.assertEqual(result, 0)
+        return output.getvalue()
+
+    def test_html_alerts_link_https_assignment_urls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Low Score", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z",
+                 "html_url": "https://example.instructure.com/courses/11/assignments/101"},
+            ]), database)
+
+            html = self.render(database)
+            self.assertIn('<a href="https://example.instructure.com/courses/11/assignments/101">Low Score</a>', html)
+
+    def test_html_alerts_escape_text_and_skip_unsafe_urls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "<script>alert(1)</script>", "points_possible": 10,
+                 "due_at": "2026-10-10T00:00:00Z", "html_url": "javascript:alert(1)"},
+                {"id": 102, "name": "No Link", "points_possible": 10, "due_at": "2026-10-11T00:00:00Z"},
+            ]), database)
+
+            html = self.render(database)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+            self.assertNotIn("javascript:", html)
+            self.assertNotIn('href=""', html)
+            self.assertIn("No Link", html)
+
+    def test_html_alerts_empty_result_is_complete_document(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Great Work", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+            ], submissions=[{"id": 201, "assignment_id": 101, "score": 10, "grade": "10",
+                             "graded_at": "2026-10-10T00:00:00Z"}]), database)
+
+            html = self.render(database)
+            self.assertTrue(html.startswith("<!DOCTYPE html>"), html[:40])
+            self.assertIn("No assignments below 90%", html)
+            self.assertIn("</html>", html)
+
+
 if __name__ == "__main__":
     unittest.main()

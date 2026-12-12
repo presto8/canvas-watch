@@ -134,7 +134,11 @@ canvas alerts --student '<student name>'
 canvas alerts --threshold 85
 canvas alerts --all-periods
 canvas alerts --quarter 2020-Q1
+canvas alerts --format html
 ```
+
+Each alert has a short tag such as `[AA]`. Use `--format html` for a report whose
+assignment names link to their Canvas pages; that is what the daily email sends.
 
 The SQL is in `queries/below_threshold_or_missing.sql`. Percentages use Canvas
 score divided by points possible; letter-only grades without a numeric score
