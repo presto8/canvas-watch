@@ -134,7 +134,25 @@ canvas alerts --student '<student name>'
 canvas alerts --threshold 85
 canvas alerts --all-periods
 canvas alerts --quarter 2020-Q1
+canvas alerts --format html
 ```
+
+Each alert has a short tag such as `[AA]`. Use `--format html` for a report whose
+assignment names link to their Canvas pages; that is what the daily email sends.
+
+Hide alerts you no longer care about by tag; the tags refresh with each sync and
+hidden assignments stay hidden across syncs:
+
+```bash
+canvas alerts                 # read the tags
+canvas hide AA AB             # preview, then confirm
+canvas hide AA-AG --yes       # a range, without the prompt
+canvas alerts --show-hidden   # review what is hidden
+canvas unhide AA              # bring it back
+```
+
+Assignments worth 0 points are left out of the alerts report (they cannot be
+graded below threshold). Add `--include-zero-points` to see them anyway.
 
 The SQL is in `queries/below_threshold_or_missing.sql`. Percentages use Canvas
 score divided by points possible; letter-only grades without a numeric score

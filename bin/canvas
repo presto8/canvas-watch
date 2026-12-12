@@ -29,10 +29,16 @@ Commands:
                        Show non-student comments on assignments
   missing [--student NAME] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Find unsubmitted assignments in the selected/current period
-  alerts [--student NAME] [--threshold PCT] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
+  alerts [--student NAME] [--threshold PCT] [--format text|html] [--include-zero-points]
+         [--show-hidden] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Find assignments below 90% or marked missing
   upcoming [--days N] [--student NAME] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Show upcoming deadlines (next 7 days, within selected period)
+  hide TAG [TAG ...] [--yes]
+                       Hide alerts by tag, e.g. 'canvas hide AA AB' or 'canvas hide AA-AG'
+  unhide TAG [TAG ...]
+                       Show hidden alerts again
+  alerts --show-hidden Show only the alerts that are hidden
   history [--limit N] [--student NAME]
                        Show recent sync runs and grade/submission changes
   materials [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
@@ -78,6 +84,9 @@ def main() -> None:
     elif command == "history":
         target = ROOT / "canvas_query.py"
         command_args = ["history", *args]
+    elif command in ("hide", "unhide"):
+        target = ROOT / "canvas_query.py"
+        command_args = [command, *args]
     elif command in ("materials", "attachments"):
         target = ROOT / "canvas_materials.py"
         command_args = args

@@ -2,21 +2,67 @@ import io
 import tempfile
 import sqlite3
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from canvas_query import (
+    alert_tag,
     estimate_grade_level,
+    expand_tag_specs,
+    hide_assignments,
+    latest_run_id,
+    mint_tags,
     set_student_graduation_year,
     show_alerts,
     show_assignments,
     show_history,
     show_not_submitted,
     show_upcoming,
+    stored_tag_map,
     student_label,
     teacher_comments,
+    unhide_assignments,
 )
+
+
+def alert_sync_data(assignments, submissions=(), student_id=7, student_name="Test Student",
+                    course_id=11, course_name="Test Course"):
+    """One sync payload whose grading period covers the given assignments."""
+    return {
+        "scraped_at": "2026-01-01T00:00:00+00:00",
+        "source": "Canvas authenticated API",
+        "students": [{
+            "student": {"id": student_id, "name": student_name},
+            "courses": [{
+                "course": {
+                    "id": course_id,
+                    "name": course_name,
+                    "term": {"name": "2026/2027 - Test Term"},
+                    "enrollments": [{
+                        "role": "ObserverEnrollment",
+                        "enrollment_state": "active",
+                        "current_grading_period_id": 7,
+                    }],
+                },
+                "data_status": "available",
+                "grading_periods": [{
+                    "id": 7,
+                    "title": "Q1",
+                    "start_date": "2026-08-01T00:00:00Z",
+                    "end_date": "2026-10-31T23:59:59Z",
+                }],
+                "assignments": list(assignments),
+                "submissions": list(submissions),
+            }],
+        }],
+    }
+
+
+ALERT_ASSIGNMENTS = [
+    {"id": 101, "name": "Low Score", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+    {"id": 102, "name": "Missing Work", "points_possible": 10, "due_at": "2026-10-11T00:00:00Z"},
+]
 from canvas_materials import canvas_file_ids
 from canvas_periods import parse_period_selector, select_grading_periods
 from canvas_scraper import store_observed_data
@@ -357,6 +403,347 @@ class AssignmentQueryTests(unittest.TestCase):
             self.assertIn("Recent syncs", output.getvalue())
             self.assertIn("Recent grade/submission changes", output.getvalue())
             self.assertIn("grade 5/10 → 8/10", output.getvalue())
+
+
+class AlertTagTests(unittest.TestCase):
+    def test_alert_tags_encode_two_letters_then_more(self):
+        self.assertEqual([alert_tag(0), alert_tag(25), alert_tag(26), alert_tag(675), alert_tag(676)],
+                         ["AA", "AZ", "BA", "ZZ", "AAA"])
+
+    def test_mint_tags_stores_one_map_per_sync_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            tags = mint_tags(database)
+            self.assertEqual(list(tags), ["AA", "AB"])
+            self.assertEqual(tags["AA"]["assignment"], "Low Score")
+            self.assertEqual(tags["AB"]["assignment"], "Missing Work")
+            self.assertEqual(tags["AA"]["scrape_run_id"], latest_run_id(database))
+
+            data = alert_sync_data(ALERT_ASSIGNMENTS)
+            data["scraped_at"] = "2026-01-02T00:00:00+00:00"
+            store_observed_data(data, database)
+            self.assertEqual(latest_run_id(database), 2)
+            self.assertEqual(stored_tag_map(database), {})
+            self.assertEqual(list(mint_tags(database)), ["AA", "AB"])
+            self.assertEqual(len(stored_tag_map(database)), 2)
+
+
+class AlertTextReportTests(unittest.TestCase):
+    def test_text_alerts_show_one_tag_per_row(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            lines = [line for line in output.getvalue().splitlines() if "Test Student" in line]
+            self.assertTrue(lines[0].startswith("[AA]"), lines[0])
+            self.assertTrue(lines[1].startswith("[AB]"), lines[1])
+            self.assertIn("Low Score", lines[0])
+
+    def test_text_alerts_keep_tags_when_filtered_to_one_student(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            first = alert_sync_data(ALERT_ASSIGNMENTS, student_id=7, student_name="Alpha Student")
+            second = alert_sync_data(
+                [{"id": 301, "name": "Second Student Work", "points_possible": 10,
+                  "due_at": "2026-10-12T00:00:00Z"}],
+                student_id=8, student_name="Zed Student", course_id=12, course_name="Other Course")
+            first["students"].extend(second["students"])
+            store_observed_data(first, database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database, student_filter="Zed")
+
+            self.assertEqual(result, 0)
+            self.assertIn("[AC]", output.getvalue())
+            self.assertIn("Second Student Work", output.getvalue())
+            self.assertNotIn("Low Score", output.getvalue())
+
+
+class AlertHtmlReportTests(unittest.TestCase):
+    def render(self, database, **kwargs):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = show_alerts(database, output_format="html", **kwargs)
+        self.assertEqual(result, 0)
+        return output.getvalue()
+
+    def test_html_alerts_link_https_assignment_urls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Low Score", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z",
+                 "html_url": "https://example.instructure.com/courses/11/assignments/101"},
+            ]), database)
+
+            html = self.render(database)
+            self.assertIn('<a href="https://example.instructure.com/courses/11/assignments/101">Low Score</a>', html)
+
+    def test_html_alerts_escape_text_and_skip_unsafe_urls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "<script>alert(1)</script>", "points_possible": 10,
+                 "due_at": "2026-10-10T00:00:00Z", "html_url": "javascript:alert(1)"},
+                {"id": 102, "name": "No Link", "points_possible": 10, "due_at": "2026-10-11T00:00:00Z"},
+            ]), database)
+
+            html = self.render(database)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+            self.assertNotIn("javascript:", html)
+            self.assertNotIn('href=""', html)
+            self.assertIn("No Link", html)
+
+    def test_html_alerts_empty_result_is_complete_document(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Great Work", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+            ], submissions=[{"id": 201, "assignment_id": 101, "score": 10, "grade": "10",
+                             "graded_at": "2026-10-10T00:00:00Z"}]), database)
+
+            html = self.render(database)
+            self.assertTrue(html.startswith("<!DOCTYPE html>"), html[:40])
+            self.assertIn("No assignments below 90%", html)
+            self.assertIn("</html>", html)
+
+
+class AlertHideTests(unittest.TestCase):
+    def test_expand_tag_specs_supports_ranges_and_rejects_reversed_ones(self):
+        self.assertEqual(expand_tag_specs(["AA-AC", "AZ"]), ["AA", "AB", "AC", "AZ"])
+        with self.assertRaises(ValueError):
+            expand_tag_specs(["AC-AA"])
+
+    def test_hide_by_tag_removes_rows_and_unhide_restores_them(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+                self.assertEqual(hide_assignments(database, ["AA"], assume_yes=True), 0)
+            self.assertIn("Hid 1 assignment", output.getvalue())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertNotIn("Low Score", output.getvalue())
+            self.assertIn("Missing Work", output.getvalue())
+
+            data = alert_sync_data(ALERT_ASSIGNMENTS)
+            data["scraped_at"] = "2026-01-02T00:00:00+00:00"
+            store_observed_data(data, database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertNotIn("Low Score", output.getvalue())
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(unhide_assignments(database, ["AA"]), 0)
+                self.assertEqual(show_alerts(database), 0)
+                output = io.StringIO()
+
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertIn("Low Score", output.getvalue())
+
+    def test_hide_refuses_when_latest_sync_has_no_tag_map(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = hide_assignments(database, ["AA"], assume_yes=True)
+
+            self.assertEqual(result, 2)
+            self.assertIn("Run `canvas alerts`", output.getvalue())
+
+    def test_show_hidden_lists_hidden_rows_with_tags(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            with redirect_stdout(io.StringIO()):
+                show_alerts(database)
+                hide_assignments(database, ["AA"], assume_yes=True)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, hidden_filter="hidden"), 0)
+            self.assertIn("[AA]", output.getvalue())
+            self.assertIn("Low Score", output.getvalue())
+            self.assertNotIn("Missing Work", output.getvalue())
+
+
+class AlertZeroPointTests(unittest.TestCase):
+    ASSIGNMENTS = [
+        {"id": 101, "name": "Zero Points", "points_possible": 0, "due_at": "2026-10-09T00:00:00Z"},
+        {"id": 102, "name": "Real Work", "points_possible": 20, "due_at": "2026-10-10T00:00:00Z"},
+    ]
+
+    def test_zero_point_assignments_are_excluded_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Real Work", output.getvalue())
+            self.assertNotIn("Zero Points", output.getvalue())
+            self.assertIn("Excluded 1 assignment worth 0 points", output.getvalue())
+            self.assertIn("[AB]", output.getvalue())
+
+    def test_include_zero_points_restores_them(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(self.ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database, include_zero_points=True)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Zero Points", output.getvalue())
+            self.assertIn("[AA]", output.getvalue())
+            self.assertNotIn("Excluded", output.getvalue())
+
+    def test_null_point_assignments_are_still_reported(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 103, "name": "Reading Assignment", "points_possible": None,
+                 "due_at": "2026-10-11T00:00:00Z"},
+            ]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            self.assertIn("Reading Assignment", output.getvalue())
+            self.assertNotIn("Excluded", output.getvalue())
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_tags_come_from_the_default_report_not_the_callers_filters(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "In Period", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+                {"id": 102, "name": "Out Of Period", "points_possible": 10, "due_at": "2026-11-05T00:00:00Z"},
+            ]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+                self.assertEqual(show_alerts(database, all_periods=True), 0)
+
+            lines = output.getvalue().splitlines()
+            in_period = [line for line in lines if "In Period" in line and "Out Of" not in line]
+            out_of_period = [line for line in lines if "Out Of Period" in line]
+            self.assertTrue(in_period[0].startswith("[AA]"), in_period[0])
+            self.assertTrue(in_period[1].startswith("[AA]"), in_period[1])
+            self.assertTrue(out_of_period[0].startswith("[--]"), out_of_period[0])
+
+    def test_hidden_assignment_leaving_the_alert_set_can_still_be_unhidden(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+            with redirect_stdout(io.StringIO()):
+                show_alerts(database)
+                self.assertEqual(hide_assignments(database, ["AA"], assume_yes=True), 0)
+
+            graded = alert_sync_data(ALERT_ASSIGNMENTS, submissions=[
+                {"id": 201, "assignment_id": 101, "score": 10, "grade": "10",
+                 "graded_at": "2026-10-10T00:00:00Z"},
+            ])
+            graded["scraped_at"] = "2026-01-02T00:00:00+00:00"
+            store_observed_data(graded, database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, hidden_filter="hidden"), 0)
+            self.assertIn("Low Score", output.getvalue())
+            self.assertIn("[AA]", output.getvalue())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(unhide_assignments(database, ["AA"]), 0)
+            self.assertIn("Unhid 1 assignment", output.getvalue())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, hidden_filter="hidden"), 0)
+            self.assertNotIn("Low Score", output.getvalue())
+
+    def test_unhide_reports_when_nothing_was_hidden(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+            with redirect_stdout(io.StringIO()):
+                show_alerts(database)
+
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = unhide_assignments(database, ["AB"])
+            self.assertEqual(result, 2)
+            self.assertIn("No alert with those tags is hidden", output.getvalue())
+
+    def test_html_report_mentions_excluded_zero_point_assignments(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Zero Points", "points_possible": 0, "due_at": "2026-10-09T00:00:00Z"},
+            ]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, output_format="html"), 0)
+            self.assertIn("Excluded 1 assignment worth 0 points", output.getvalue())
+
+    def test_html_escapes_quotes_in_assignment_urls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Quoted", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z",
+                 "html_url": 'https://example.instructure.com/courses/1/assignments/2?x="onmouseover=alert(1)'},
+            ]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database, output_format="html"), 0)
+            self.assertIn("&quot;onmouseover", output.getvalue())
+            self.assertNotIn('x="onmouseover', output.getvalue())
+
+    def test_empty_text_report_says_so(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data([
+                {"id": 101, "name": "Great Work", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+            ], submissions=[{"id": 201, "assignment_id": 101, "score": 10, "grade": "10",
+                             "graded_at": "2026-10-10T00:00:00Z"}]), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(show_alerts(database), 0)
+            self.assertIn("No assignments below 90% or missing", output.getvalue())
+
+    def test_tag_ranges_reject_single_letter_endpoints(self):
+        with self.assertRaises(ValueError):
+            expand_tag_specs(["A-C"])
 
 
 if __name__ == "__main__":
