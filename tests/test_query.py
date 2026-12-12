@@ -427,5 +427,42 @@ class AlertTagTests(unittest.TestCase):
             self.assertEqual(len(stored_tag_map(database)), 2)
 
 
+class AlertTextReportTests(unittest.TestCase):
+    def test_text_alerts_show_one_tag_per_row(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database)
+
+            self.assertEqual(result, 0)
+            lines = [line for line in output.getvalue().splitlines() if "Test Student" in line]
+            self.assertTrue(lines[0].startswith("[AA]"), lines[0])
+            self.assertTrue(lines[1].startswith("[AB]"), lines[1])
+            self.assertIn("Low Score", lines[0])
+
+    def test_text_alerts_keep_tags_when_filtered_to_one_student(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            first = alert_sync_data(ALERT_ASSIGNMENTS, student_id=7, student_name="Alpha Student")
+            second = alert_sync_data(
+                [{"id": 301, "name": "Second Student Work", "points_possible": 10,
+                  "due_at": "2026-10-12T00:00:00Z"}],
+                student_id=8, student_name="Zed Student", course_id=12, course_name="Other Course")
+            first["students"].extend(second["students"])
+            store_observed_data(first, database)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = show_alerts(database, student_filter="Zed")
+
+            self.assertEqual(result, 0)
+            self.assertIn("[AC]", output.getvalue())
+            self.assertIn("Second Student Work", output.getvalue())
+            self.assertNotIn("Low Score", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

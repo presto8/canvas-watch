@@ -664,10 +664,16 @@ def show_alerts(
         print(f"No assignments below {threshold:g}% or missing in the {scope}.")
         return 0
 
+    tags = mint_tags(db_path, threshold, all_periods, selector)
+    tag_of = {(item["student_id"], item["course_id"], item["assignment_id"]): tag
+              for tag, item in tags.items()}
+
     print(f"Assignments below {threshold:g}% or missing in the {scope}: {len(rows)}")
-    print(f"{'STUDENT':24} {'COURSE':36} {'ASSIGNMENT':42} {'SCORE':14} {'PERCENT':10} {'DUE':12} FLAG")
-    print(f"{'-' * 24} {'-' * 36} {'-' * 42} {'-' * 14} {'-' * 10} {'-' * 12} {'-' * 18}")
+    print(f"{'TAG':5} {'STUDENT':24} {'COURSE':36} {'ASSIGNMENT':42} {'SCORE':14} {'PERCENT':10} {'DUE':12} FLAG")
+    print(f"{'-' * 5} {'-' * 24} {'-' * 36} {'-' * 42} {'-' * 14} {'-' * 10} {'-' * 12} {'-' * 18}")
     for row in rows:
+        key = (row["student_id"], row["course_id"], row["assignment_id"])
+        tag = f"[{tag_of[key]}]" if key in tag_of else "[--]"
         student = (row["student"] or "")[:24]
         course = (row["course"] or "")[:36]
         assignment = (row["assignment"] or "")[:42]
@@ -683,7 +689,7 @@ def show_alerts(
         flag = row["reason"]
         if row["data_status"] == "partial":
             flag += "*"
-        print(f"{student:24} {course:36} {assignment:42} {score:14} {percentage:10} {due:12} {flag}")
+        print(f"{tag:5} {student:24} {course:36} {assignment:42} {score:14} {percentage:10} {due:12} {flag}")
     print("\nPercentages use Canvas score ÷ points possible. Letter-only grades without numeric scores may not be comparable.")
     if selector.get("grade_level") is not None:
         warn_unconfigured_students(students_without_graduation_year(db_path, student_filter))
