@@ -29,7 +29,8 @@ Commands:
                        Show non-student comments on assignments
   missing [--student NAME] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Find unsubmitted assignments in the selected/current period
-  alerts [--student NAME] [--threshold PCT] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
+  alerts [--student NAME] [--threshold PCT] [--format text|html] [--include-zero-points]
+         [--show-hidden] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Find assignments below 90% or marked missing
   upcoming [--days N] [--student NAME] [--quarter YEAR/GRADE-QN | --semester YEAR/GRADE-SN | --all-periods]
                        Show upcoming deadlines (next 7 days, within selected period)

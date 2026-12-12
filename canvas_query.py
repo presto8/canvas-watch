@@ -139,6 +139,7 @@ def ensure_annotation_tables(db_path: Path) -> None:
                     student_id INTEGER NOT NULL,
                     course_id INTEGER NOT NULL,
                     assignment_id INTEGER NOT NULL,
+                    tag TEXT,
                     student_name TEXT,
                     course_name TEXT,
                     assignment_name TEXT,
@@ -146,6 +147,9 @@ def ensure_annotation_tables(db_path: Path) -> None:
                     PRIMARY KEY (student_id, course_id, assignment_id)
                 );
             """)
+        hidden_columns = {row[1] for row in connection.execute("PRAGMA table_info(hidden_assignments)")}
+        if "tag" not in hidden_columns:
+            connection.execute("ALTER TABLE hidden_assignments ADD COLUMN tag TEXT")
     finally:
         connection.close()
     os.chmod(db_path, 0o600)
@@ -207,16 +211,16 @@ def stored_tag_map(db_path: Path) -> dict[str, sqlite3.Row]:
     return {row["tag"]: row for row in rows}
 
 
-def mint_tags(
-    db_path: Path,
-    threshold: float = 90.0,
-    all_periods: bool = False,
-    period_selector: dict | None = None,
-) -> dict[str, sqlite3.Row]:
-    """Tag the latest sync's alerts, store the map, and return tag -> row."""
+def mint_tags(db_path: Path) -> dict[str, sqlite3.Row]:
+    """Tag the latest sync's standard alert report, store the map, and return it.
+
+    The tag set is always the default report (90% threshold, current grading
+    period, all hidden and zero-point rows included) so that flags such as
+    ``--all-periods`` or ``--threshold`` never renumber a tag.
+    """
     ensure_annotation_tables(db_path)
     run_id = latest_run_id(db_path)
-    rows = alert_rows(db_path, None, threshold, all_periods, period_selector,
+    rows = alert_rows(db_path, None, 90.0, False, parse_period_selector(None, None),
                       hidden_filter="all", include_zero_points=True)
     tags = {alert_tag(index): dict(row, scrape_run_id=run_id)
             for index, row in enumerate(rows)}
@@ -659,7 +663,8 @@ def safe_https_url(value: str | None) -> str | None:
 
 
 def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
-               threshold: float = 90.0, scope: str = "current quarter") -> str:
+               threshold: float = 90.0, scope: str = "current quarter",
+               excluded_zero_points: int = 0) -> str:
     """Render alert rows as a complete HTML document with assignment links."""
     tag_of = {(item["student_id"], item["course_id"], item["assignment_id"]): tag
               for tag, item in tags.items()}
@@ -681,6 +686,10 @@ def alert_html(rows: list[sqlite3.Row], tags: dict[str, sqlite3.Row],
         "<body>",
         "<h1>Canvas alerts</h1>",
     ]
+    if excluded_zero_points:
+        label = "assignment" if excluded_zero_points == 1 else "assignments"
+        parts.append(f"<p>Excluded {excluded_zero_points} {label} worth 0 points; "
+                     "run `canvas alerts --include-zero-points` to see them.</p>")
     if not rows:
         parts.append(f"<p>No assignments below {threshold:g}% or missing in the {text(scope)}.</p>")
     else:
@@ -733,7 +742,7 @@ def expand_tag_specs(specs: list[str]) -> list[str]:
             continue
         if "-" in text:
             start, _, end = text.partition("-")
-            if len(start) != len(end) or not start.isalpha() or not end.isalpha():
+            if len(start) < 2 or len(start) != len(end) or not start.isalpha() or not end.isalpha():
                 raise ValueError(f"Invalid tag range: {spec!r}")
             first = tag_index(start)
             last = tag_index(end)
@@ -793,14 +802,14 @@ def hide_assignments(db_path: Path, specs: list[str], assume_yes: bool = False) 
         with connection:
             connection.executemany("""
                 INSERT OR REPLACE INTO hidden_assignments (
-                    student_id, course_id, assignment_id,
+                    student_id, course_id, assignment_id, tag,
                     student_name, course_name, assignment_name, hidden_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, [
-                (item["student_id"], item["course_id"], item["assignment_id"],
+                (item["student_id"], item["course_id"], item["assignment_id"], tag,
                  item["student"], item["course"], item["assignment"],
                  datetime.now(timezone.utc).isoformat())
-                for item in targets
+                for tag, item in zip(wanted, targets)
             ])
     except sqlite3.Error as exc:
         print(f"Could not hide alerts: {exc}", file=sys.stderr)
@@ -824,29 +833,80 @@ def unhide_assignments(db_path: Path, specs: list[str]) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    tags = stored_tag_map(db_path)
-    if not tags:
-        tags = mint_tags(db_path)
-    targets = [tags[tag] for tag in wanted if tag in tags]
-    if not targets:
-        print("No hidden alert matches those tags.", file=sys.stderr)
-        return 2
-
     connection = sqlite3.connect(db_path)
+    removed = 0
     try:
         with connection:
-            cursor = connection.executemany("""
-                DELETE FROM hidden_assignments
-                WHERE student_id = ? AND course_id = ? AND assignment_id = ?
-            """, [(item["student_id"], item["course_id"], item["assignment_id"])
-                  for item in targets])
+            for tag in wanted:
+                cursor = connection.execute("DELETE FROM hidden_assignments WHERE tag = ?", (tag,))
+                removed += cursor.rowcount
     except sqlite3.Error as exc:
         print(f"Could not unhide alerts: {exc}", file=sys.stderr)
         return 1
     finally:
         connection.close()
     os.chmod(db_path, 0o600)
-    print(f"Unhid {len(targets)} assignment(s).")
+    if not removed:
+        print(f"No alert with those tags is hidden: {', '.join(wanted)}", file=sys.stderr)
+        return 2
+    print(f"Unhid {removed} assignment(s).")
+    return 0
+
+
+def hidden_assignment_rows(db_path: Path) -> list[sqlite3.Row]:
+    """List hidden alerts from storage, even if they no longer qualify as alerts."""
+    connection = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        return connection.execute("""
+            SELECT tag, student_name AS student, course_name AS course,
+                   assignment_name AS assignment, hidden_at
+            FROM hidden_assignments
+            ORDER BY student_name, course_name, assignment_name
+        """).fetchall()
+    finally:
+        connection.close()
+
+
+def show_hidden_assignments(db_path: Path, output_format: str = "text") -> int:
+    rows = hidden_assignment_rows(db_path)
+    if not rows:
+        if output_format == "html":
+            print("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+                  "<title>Hidden Canvas alerts</title></head><body>"
+                  "<h1>Hidden Canvas alerts</h1><p>No assignments are hidden.</p>"
+                  "</body></html>", end="")
+        else:
+            print("No assignments are hidden.")
+        return 0
+    if output_format == "html":
+        parts = [
+            "<!DOCTYPE html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8"><title>Hidden Canvas alerts</title></head>',
+            "<body>",
+            "<h1>Hidden Canvas alerts</h1>",
+            "<table>",
+            "<thead><tr><th>Tag</th><th>Student</th><th>Course</th><th>Assignment</th><th>Hidden</th></tr></thead>",
+            "<tbody>",
+        ]
+        for row in rows:
+            cells = [f"[{row['tag']}]" if row["tag"] else "[--]", row["student"], row["course"],
+                     row["assignment"], (row["hidden_at"] or "")[:10]]
+            parts.append("<tr>" + "".join(
+                f"<td>{html.escape('' if cell is None else str(cell), quote=True)}</td>" for cell in cells
+            ) + "</tr>")
+        parts.extend(["</tbody>", "</table>", "</body>", "</html>"])
+        print("\n".join(parts), end="")
+        return 0
+
+    print(f"Hidden assignments: {len(rows)}")
+    print(f"{'TAG':5} {'STUDENT':24} {'COURSE':36} {'ASSIGNMENT':42} HIDDEN")
+    print(f"{'-' * 5} {'-' * 24} {'-' * 36} {'-' * 42} {'-' * 10}")
+    for row in rows:
+        tag = f"[{row['tag']}]" if row["tag"] else "[--]"
+        print(f"{tag:5} {(row['student'] or '')[:24]:24} {(row['course'] or '')[:36]:36} "
+              f"{(row['assignment'] or '')[:42]:42} {(row['hidden_at'] or '')[:10]}")
     return 0
 
 
@@ -871,6 +931,8 @@ def show_alerts(
     except (sqlite3.Error, OSError) as exc:
         print(f"Could not prepare alert annotations: {exc}", file=sys.stderr)
         return 1
+    if hidden_filter == "hidden":
+        return show_hidden_assignments(db_path, output_format)
     try:
         selector = period_selector or parse_period_selector(None, None)
         rows = alert_rows(db_path, student_filter, threshold, all_periods, selector,
@@ -885,9 +947,13 @@ def show_alerts(
         return 1
 
     scope = period_scope(selector, all_periods)
-    tags = mint_tags(db_path, threshold, all_periods, selector)
+    try:
+        tags = mint_tags(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Could not tag alerts: {exc}", file=sys.stderr)
+        return 1
     if output_format == "html":
-        print(alert_html(rows, tags, threshold, scope), end="")
+        print(alert_html(rows, tags, threshold, scope, excluded_zero_points), end="")
         if selector.get("grade_level") is not None:
             warn_unconfigured_students(students_without_graduation_year(db_path, student_filter))
         return 0
