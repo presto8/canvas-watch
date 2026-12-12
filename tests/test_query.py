@@ -7,16 +7,59 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from canvas_query import (
+    alert_tag,
     estimate_grade_level,
+    latest_run_id,
+    mint_tags,
     set_student_graduation_year,
     show_alerts,
     show_assignments,
     show_history,
     show_not_submitted,
     show_upcoming,
+    stored_tag_map,
     student_label,
     teacher_comments,
 )
+
+
+def alert_sync_data(assignments, submissions=(), student_id=7, student_name="Test Student",
+                    course_id=11, course_name="Test Course"):
+    """One sync payload whose grading period covers the given assignments."""
+    return {
+        "scraped_at": "2026-01-01T00:00:00+00:00",
+        "source": "Canvas authenticated API",
+        "students": [{
+            "student": {"id": student_id, "name": student_name},
+            "courses": [{
+                "course": {
+                    "id": course_id,
+                    "name": course_name,
+                    "term": {"name": "2026/2027 - Test Term"},
+                    "enrollments": [{
+                        "role": "ObserverEnrollment",
+                        "enrollment_state": "active",
+                        "current_grading_period_id": 7,
+                    }],
+                },
+                "data_status": "available",
+                "grading_periods": [{
+                    "id": 7,
+                    "title": "Q1",
+                    "start_date": "2026-08-01T00:00:00Z",
+                    "end_date": "2026-10-31T23:59:59Z",
+                }],
+                "assignments": list(assignments),
+                "submissions": list(submissions),
+            }],
+        }],
+    }
+
+
+ALERT_ASSIGNMENTS = [
+    {"id": 101, "name": "Low Score", "points_possible": 10, "due_at": "2026-10-10T00:00:00Z"},
+    {"id": 102, "name": "Missing Work", "points_possible": 10, "due_at": "2026-10-11T00:00:00Z"},
+]
 from canvas_materials import canvas_file_ids
 from canvas_periods import parse_period_selector, select_grading_periods
 from canvas_scraper import store_observed_data
@@ -357,6 +400,31 @@ class AssignmentQueryTests(unittest.TestCase):
             self.assertIn("Recent syncs", output.getvalue())
             self.assertIn("Recent grade/submission changes", output.getvalue())
             self.assertIn("grade 5/10 → 8/10", output.getvalue())
+
+
+class AlertTagTests(unittest.TestCase):
+    def test_alert_tags_encode_two_letters_then_more(self):
+        self.assertEqual([alert_tag(0), alert_tag(25), alert_tag(26), alert_tag(675), alert_tag(676)],
+                         ["AA", "AZ", "BA", "ZZ", "AAA"])
+
+    def test_mint_tags_stores_one_map_per_sync_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "canvas.sqlite3"
+            store_observed_data(alert_sync_data(ALERT_ASSIGNMENTS), database)
+
+            tags = mint_tags(database, 90.0, False, parse_period_selector(None, None))
+            self.assertEqual(list(tags), ["AA", "AB"])
+            self.assertEqual(tags["AA"]["assignment"], "Low Score")
+            self.assertEqual(tags["AB"]["assignment"], "Missing Work")
+            self.assertEqual(tags["AA"]["scrape_run_id"], latest_run_id(database))
+
+            data = alert_sync_data(ALERT_ASSIGNMENTS)
+            data["scraped_at"] = "2026-01-02T00:00:00+00:00"
+            store_observed_data(data, database)
+            self.assertEqual(latest_run_id(database), 2)
+            self.assertEqual(stored_tag_map(database), {})
+            self.assertEqual(list(mint_tags(database, 90.0, False, parse_period_selector(None, None))), ["AA", "AB"])
+            self.assertEqual(len(stored_tag_map(database)), 2)
 
 
 if __name__ == "__main__":

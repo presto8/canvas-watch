@@ -7,10 +7,14 @@ WITH latest_course_runs AS (
         s.name AS student,
         COALESCE(c.name, 'Course ' || cs.course_id) AS course,
         COALESCE(a.name, 'Assignment ' || a.assignment_id) AS assignment,
+        s.id AS student_id,
+        cs.course_id AS course_id,
         a.assignment_id,
         a.due_at,
         a.points_possible,
         a.raw_json AS assignment_json,
+        json_extract(a.raw_json, '$.html_url') AS html_url,
+        h.assignment_id IS NOT NULL AS is_hidden,
         sub.score,
         sub.grade,
         sub.submitted_at,
@@ -56,9 +60,18 @@ WITH latest_course_runs AS (
      AND sub.student_id = a.student_id
      AND sub.course_id = a.course_id
      AND sub.assignment_id = a.assignment_id
+    LEFT JOIN hidden_assignments AS h
+      ON h.student_id = cs.student_id
+     AND h.course_id = cs.course_id
+     AND h.assignment_id = a.assignment_id
     WHERE e.enrollment_state = 'active'
       AND COALESCE(json_extract(a.raw_json, '$.published'), 1) <> 0
       AND COALESCE(json_extract(sub.raw_json, '$.excused'), 0) = 0
+      AND (CASE :hidden_filter
+             WHEN 'hidden' THEN h.assignment_id IS NOT NULL
+             WHEN 'all' THEN 1
+             ELSE h.assignment_id IS NULL
+           END)
       AND (:student IS NULL OR lower(s.name) LIKE '%' || lower(:student) || '%')
       AND (
           :all_periods = 1
@@ -99,6 +112,11 @@ SELECT
     student,
     course,
     assignment,
+    student_id,
+    course_id,
+    assignment_id,
+    html_url,
+    is_hidden,
     due_at,
     score,
     points_possible,

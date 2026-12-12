@@ -92,6 +92,146 @@ def ensure_graduation_year_column(db_path: Path) -> None:
     os.chmod(db_path, 0o600)
 
 
+def alert_tag(index: int) -> str:
+    """Encode a zero-based alert position as AA..ZZ, then AAA, and so on."""
+    if index < 0:
+        raise ValueError("Alert tag index must not be negative.")
+    length = 2
+    remaining = index
+    while remaining >= 26 ** length:
+        remaining -= 26 ** length
+        length += 1
+    letters = []
+    for _ in range(length):
+        letters.append(chr(ord("A") + remaining % 26))
+        remaining //= 26
+    return "".join(reversed(letters))
+
+
+def ensure_annotation_tables(db_path: Path) -> None:
+    """Create the tables that store local annotations about Canvas data."""
+    connection = sqlite3.connect(db_path)
+    try:
+        with connection:
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS alert_tags (
+                    scrape_run_id INTEGER NOT NULL,
+                    tag TEXT NOT NULL,
+                    student_id INTEGER NOT NULL,
+                    course_id INTEGER NOT NULL,
+                    assignment_id INTEGER NOT NULL,
+                    student_name TEXT,
+                    course_name TEXT,
+                    assignment_name TEXT,
+                    PRIMARY KEY (scrape_run_id, tag)
+                );
+                CREATE INDEX IF NOT EXISTS idx_alert_tags_assignment
+                    ON alert_tags(scrape_run_id, student_id, course_id, assignment_id);
+                CREATE TABLE IF NOT EXISTS hidden_assignments (
+                    student_id INTEGER NOT NULL,
+                    course_id INTEGER NOT NULL,
+                    assignment_id INTEGER NOT NULL,
+                    student_name TEXT,
+                    course_name TEXT,
+                    assignment_name TEXT,
+                    hidden_at TEXT NOT NULL,
+                    PRIMARY KEY (student_id, course_id, assignment_id)
+                );
+            """)
+    finally:
+        connection.close()
+    os.chmod(db_path, 0o600)
+
+
+def latest_run_id(db_path: Path) -> int | None:
+    connection = sqlite3.connect(db_path)
+    try:
+        row = connection.execute("SELECT MAX(id) FROM scrape_runs").fetchone()
+    finally:
+        connection.close()
+    return row[0] if row and row[0] is not None else None
+
+
+def alert_rows(
+    db_path: Path,
+    student_filter: str | None = None,
+    threshold: float = 90.0,
+    all_periods: bool = False,
+    period_selector: dict | None = None,
+    hidden_filter: str = "visible",
+    include_zero_points: bool = False,
+) -> list[sqlite3.Row]:
+    """Run the alerts query and return its rows."""
+    sql = (Path(__file__).parent / "queries" / "below_threshold_or_missing.sql").read_text(encoding="utf-8")
+    selector = period_selector or parse_period_selector(None, None)
+    connection = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        return connection.execute(sql, {
+            "student": student_filter,
+            "threshold": threshold,
+            "all_periods": int(all_periods),
+            "hidden_filter": hidden_filter,
+            "include_zero_points": int(include_zero_points),
+            **selector,
+        }).fetchall()
+    finally:
+        connection.close()
+
+
+def stored_tag_map(db_path: Path) -> dict[str, sqlite3.Row]:
+    """Return the tag map stored for the latest sync run, if it has one."""
+    run_id = latest_run_id(db_path)
+    if run_id is None:
+        return {}
+    connection = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        rows = connection.execute("""
+            SELECT tag, scrape_run_id, student_id, course_id, assignment_id,
+                   student_name AS student, course_name AS course, assignment_name AS assignment
+            FROM alert_tags
+            WHERE scrape_run_id = ?
+            ORDER BY tag
+        """, (run_id,)).fetchall()
+    finally:
+        connection.close()
+    return {row["tag"]: row for row in rows}
+
+
+def mint_tags(
+    db_path: Path,
+    threshold: float = 90.0,
+    all_periods: bool = False,
+    period_selector: dict | None = None,
+) -> dict[str, sqlite3.Row]:
+    """Tag the latest sync's alerts, store the map, and return tag -> row."""
+    ensure_annotation_tables(db_path)
+    run_id = latest_run_id(db_path)
+    rows = alert_rows(db_path, None, threshold, all_periods, period_selector,
+                      hidden_filter="all", include_zero_points=True)
+    tags = {alert_tag(index): dict(row, scrape_run_id=run_id)
+            for index, row in enumerate(rows)}
+    connection = sqlite3.connect(db_path)
+    try:
+        with connection:
+            connection.execute("DELETE FROM alert_tags WHERE scrape_run_id = ?", (run_id,))
+            connection.executemany("""
+                INSERT OR REPLACE INTO alert_tags (
+                    scrape_run_id, tag, student_id, course_id, assignment_id,
+                    student_name, course_name, assignment_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                (run_id, tag, row["student_id"], row["course_id"], row["assignment_id"],
+                 row["student"], row["course"], row["assignment"])
+                for tag, row in tags.items()
+            ])
+    finally:
+        connection.close()
+    os.chmod(db_path, 0o600)
+    return tags
+
+
 def set_student_graduation_year(db_path: Path, student_query: str, graduation_year: int) -> int:
     if not 1900 <= graduation_year <= 2200:
         print("Graduation year must be between 1900 and 2200.", file=sys.stderr)
@@ -507,28 +647,17 @@ def show_alerts(
     if not 0 <= threshold <= 100:
         print("--threshold must be between 0 and 100.", file=sys.stderr)
         return 2
-    query_path = Path(__file__).parent / "queries" / "below_threshold_or_missing.sql"
     try:
-        sql = query_path.read_text(encoding="utf-8")
-        connection = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
-    except (OSError, sqlite3.Error) as exc:
-        print(f"Could not open alerts query/database: {exc}", file=sys.stderr)
+        ensure_annotation_tables(db_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"Could not prepare alert annotations: {exc}", file=sys.stderr)
         return 1
-
     try:
         selector = period_selector or parse_period_selector(None, None)
-        rows = connection.execute(sql, {
-            "student": student_filter,
-            "threshold": threshold,
-            "all_periods": int(all_periods),
-            **selector,
-        }).fetchall()
+        rows = alert_rows(db_path, student_filter, threshold, all_periods, selector)
     except sqlite3.Error as exc:
         print(f"Could not query low-grade/missing assignments: {exc}", file=sys.stderr)
         return 1
-    finally:
-        connection.close()
 
     scope = period_scope(selector, all_periods)
     if not rows:
